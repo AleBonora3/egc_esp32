@@ -1,0 +1,23 @@
+menu "ECG ESP32-S3"
+
+config ECG_BENCH_EXTERNAL_INPUT
+    bool "Use the external MAX30003 ECG input"
+    default n
+    help
+        Route the MAX30003 external inputs to its ECG front end.
+        Use an ECG simulator or an electrically verified laboratory setup.
+        With this option off, use the internal 1 Hz calibration source.
+
+config ECG_SYNTHETIC_SOURCE
+    bool "Use a deterministic synthetic ECG instead of the MAX30003"
+    default n
+    help
+        Generate one beat per second without accessing the sensor or its GPIOs.
+        This option takes precedence over the external MAX30003 input setting.
+
+config ECG_SYNTHETIC_GAPS
+    bool "Skip 16 synthetic samples every 16 seconds"
+    depends on ECG_SYNTHETIC_SOURCE
+    default n
+
+endmenu

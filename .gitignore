@@ -16,6 +16,9 @@
 # Log files
 *.log
 
+# Acquisizioni ECG personali
+/acquisizioni_ecg_locali/
+
 # Build artifacts and directories
 **/build/
 build/

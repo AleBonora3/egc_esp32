@@ -1,192 +1,133 @@
-#include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
-#include "driver/spi_master.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 
-#define MAX30003_CS_GPIO   10
-#define MAX30003_MOSI_GPIO 11
-#define MAX30003_SCK_GPIO  12
-#define MAX30003_MISO_GPIO 13
+#include "ecg_detector.h"
+#include "ecg_pipeline.h"
+#include "max30003.h"
 
-#define MAX30003_REG_NOOP      0x00
-#define MAX30003_REG_STATUS    0x01
-#define MAX30003_REG_SW_RST    0x08
-#define MAX30003_REG_SYNCH     0x09
-#define MAX30003_REG_FIFO_RST  0x0A
-#define MAX30003_REG_INFO      0x0F
-#define MAX30003_REG_CNFG_GEN  0x10
-#define MAX30003_REG_CNFG_CAL  0x12
-#define MAX30003_REG_CNFG_EMUX 0x14
-#define MAX30003_REG_CNFG_ECG  0x15
-#define MAX30003_REG_ECG_FIFO  0x21
+#define ECG_QUEUE_CAPACITY 256u
+#define ECG_OUTPUT_CAPACITY 512u
 
-#define MAX30003_INFO_MASK  0xF03000u
-#define MAX30003_INFO_MATCH 0x503000u
-#define MAX30003_STATUS_PLLINT (1u << 8)
-#define MAX30003_FIFO_DEPTH 32u
+#if defined(CONFIG_ECG_SYNTHETIC_SOURCE)
+#define ECG_SOURCE_MODE ECG_SYNTHETIC
+static const char source[] = "sintetica";
+#elif defined(CONFIG_ECG_BENCH_EXTERNAL_INPUT)
+#define ECG_SOURCE_MODE ECG_EXTERNAL
+static const char source[] = "esterna";
+#else
+#define ECG_SOURCE_MODE ECG_CALIBRATION
+static const char source[] = "calibrazione";
+#endif
 
-#define MAX30003_ETAG_VALID     0u
-#define MAX30003_ETAG_VALID_EOF 2u
-#define MAX30003_ETAG_FAST_EOF  3u
-#define MAX30003_ETAG_EMPTY     6u
-#define MAX30003_ETAG_OVERFLOW  7u
-
-static uint32_t max30003_read_register(spi_device_handle_t sensor, uint8_t address)
+static void publish_sample(QueueHandle_t samples, ecg_input_t sample, ecg_diagnostics_t *diag)
 {
-    spi_transaction_t transaction = {
-        .flags = SPI_TRANS_USE_RXDATA,
-        .cmd = (address << 1) | 1,  // Indirizzo sui primi 7 bit, lettura sull'ultimo.
-        .rxlength = 24,
-    };
-
-    ESP_ERROR_CHECK(spi_device_polling_transmit(sensor, &transaction));
-
-    // Il MAX30003 invia prima il byte piu significativo.
-    return ((uint32_t)transaction.rx_data[0] << 16)
-         | ((uint32_t)transaction.rx_data[1] << 8)
-         | transaction.rx_data[2];
+    if (xQueueSend(samples, &sample, 0) != pdTRUE) {
+        ++diag->dropped;
+        diag->peak_queued = ECG_QUEUE_CAPACITY;
+    }
 }
 
-static void max30003_write_register(spi_device_handle_t sensor, uint8_t address, uint32_t value)
+static int32_t synthetic_counts(uint64_t index)
 {
-    spi_transaction_t transaction = {
-        .flags = SPI_TRANS_USE_TXDATA,
-        .cmd = address << 1,  // Bit 0 a zero per una scrittura.
-        .length = 24,
-        .tx_data = {(uint8_t)(value >> 16), (uint8_t)(value >> 8), (uint8_t)value},
-    };
-
-    ESP_ERROR_CHECK(spi_device_polling_transmit(sensor, &transaction));
+    int phase = (int)(index % ECG_SAMPLE_RATE);
+    int distance = abs(phase - 80);
+    int32_t qrs = distance < 4 ? (4 - distance) * 3000 : 0;
+    return qrs + phase / 8;
 }
 
-static bool max30003_start_calibration(spi_device_handle_t sensor)
+static void acquisition_task(void *arg)
 {
-    const struct {
-        uint8_t address;
-        const char *name;
-        uint32_t value;
-        uint32_t mask;
-    } settings[] = {
-        // Datasheet Rev. 3, tabelle 24, 26, 29 e 21.
-        {MAX30003_REG_CNFG_CAL,  "CNFG_CAL",  0x604800u, 0x707FFFu},  // Bipolare, 1 Hz, 50%.
-        {MAX30003_REG_CNFG_EMUX, "CNFG_EMUX", 0x3B0000u, 0xBF0000u},  // Ingressi esterni aperti, VCALP/VCALN.
-        {MAX30003_REG_CNFG_ECG,  "CNFG_ECG",  0x405000u, 0xC37000u},  // 256 SPS, gain 20, HPF 0.5 Hz, LPF 40.96 Hz.
-        {MAX30003_REG_CNFG_GEN,  "CNFG_GEN",  0x080004u, 0xF83FFFu},  // Canale ECG acceso, FMSTR = FCLK.
-    };
-
-    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
-        max30003_write_register(sensor, settings[i].address, settings[i].value);
-        uint32_t readback = max30003_read_register(sensor, settings[i].address);
-        if ((readback & settings[i].mask) != (settings[i].value & settings[i].mask)) {
-            printf("# %s: scritto 0x%06" PRIX32 ", letto 0x%06" PRIX32 "\n",
-                   settings[i].name, settings[i].value, readback);
-            return false;
-        }
-        printf("# %s = 0x%06" PRIX32 " | OK\n", settings[i].name, readback);
+    const ecg_io_t *io = arg;
+    const bool synthetic = io->source_mode == ECG_SYNTHETIC;
+    const bool calibration = io->source_mode == ECG_CALIBRATION;
+    if (!synthetic && max30003_start(calibration, xTaskGetCurrentTaskHandle()) != ESP_OK) {
+        // Il task di elaborazione può segnalare il timeout al client anche senza sensore.
+        vTaskDelete(NULL);
+        return;
     }
 
-    // PLLINT resta latched fino alla lettura di STATUS anche dopo il lock.
-    unsigned clear_reads = 0;
-    for (unsigned attempt = 0; attempt < 100; ++attempt) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        uint32_t status = max30003_read_register(sensor, MAX30003_REG_STATUS);
-        clear_reads = (status & MAX30003_STATUS_PLLINT) ? 0 : clear_reads + 1;
-        if (clear_reads == 2) {
-            max30003_write_register(sensor, MAX30003_REG_SYNCH, 0);
-            return true;
-        }
-    }
+    uint64_t next_index = 0;
+    uint32_t epoch = 0;
+    int64_t origin_us = esp_timer_get_time();
+    int64_t next_report_us = origin_us + 1000000;
+    ecg_diagnostics_t diag = {0};
+    for (;;) {
+        if (synthetic) {
+            vTaskDelay(1);
+            int64_t now = esp_timer_get_time();
+            uint64_t due = (uint64_t)(now - origin_us) * ECG_SAMPLE_RATE / 1000000u + 1;
+            if (due > next_index + ECG_SAMPLE_RATE) {
+                next_index = due - ECG_SAMPLE_RATE;
+            }
+            while (next_index < due) {
+                uint64_t index = next_index++;
+#ifdef CONFIG_ECG_SYNTHETIC_GAPS
+                if (index % 4096 >= 2176 && index % 4096 < 2192) {
+                    continue;
+                }
+#endif
+                int64_t at = origin_us + (int64_t)(index * 1000000u / ECG_SAMPLE_RATE);
+                publish_sample(io->samples, (ecg_input_t){index, at, synthetic_counts(index), 0}, &diag);
+            }
+        } else {
+            uint32_t notifications = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(40));
+            diag.irq_count += notifications;
+            diag.timeouts += notifications == 0;
 
-    printf("# Timeout PLL: controlla il clock FCLK del MAX30003\n");
-    return false;
-}
-
-static void max30003_read_fifo(spi_device_handle_t sensor, uint32_t *next_sample)
-{
-    for (unsigned i = 0; i < MAX30003_FIFO_DEPTH; ++i) {
-        uint32_t word = max30003_read_register(sensor, MAX30003_REG_ECG_FIFO);
-        unsigned tag = (word >> 3) & 7u;
-
-        if (tag == MAX30003_ETAG_EMPTY) {
-            return;
-        }
-        if (tag > MAX30003_ETAG_FAST_EOF) {
-            max30003_write_register(sensor, MAX30003_REG_FIFO_RST, 0);
-            *next_sample = 0;
-            printf("# FIFO: %s (ETAG %u), nuova sequenza\n",
-                   tag == MAX30003_ETAG_OVERFLOW ? "overflow" : "tag riservato", tag);
-            return;
+            max30003_batch_t batch;
+            max30003_read_batch(&next_index, &batch);
+            diag.overflows += batch.overflow;
+            diag.reserved_tags += batch.reserved_tag;
+            epoch += batch.overflow || batch.reserved_tag;
+            int64_t observed = esp_timer_get_time();
+            for (unsigned i = 0; i < batch.count; ++i) {
+                max30003_sample_t sample = batch.samples[i];
+                // Stima l'istante nel blocco FIFO usando la griglia del sensore.
+                uint64_t age_us = (next_index - 1 - sample.index) * 1000000u / ECG_SAMPLE_RATE;
+                publish_sample(io->samples, (ecg_input_t){sample.index, observed - (int64_t)age_us,
+                                             sample.counts, epoch}, &diag);
+            }
         }
 
-        uint32_t index = (*next_sample)++;
-        if (tag == MAX30003_ETAG_VALID || tag == MAX30003_ETAG_VALID_EOF) {
-            uint32_t raw18 = word >> 6;
-            // In complemento a due il bit 17 pesa -2^17.
-            int32_t counts = (int32_t)(raw18 & 0x1FFFFu) - (int32_t)(raw18 & 0x20000u);
-            printf("%" PRIu32 ",%" PRId32 "\n", index, counts);
+        unsigned queued = uxQueueMessagesWaiting(io->samples);
+        if (queued > diag.peak_queued) {
+            diag.peak_queued = queued;
         }
-        if (tag >= MAX30003_ETAG_VALID_EOF) {
-            return;
+        int64_t now = esp_timer_get_time();
+        if (now >= next_report_us) {
+            xQueueOverwrite(io->diagnostics, &diag);
+            next_report_us = now + 1000000;
         }
     }
 }
 
 void app_main(void)
 {
-    printf("ECG ESP32-S3 - Step 3: calibrazione interna MAX30003\n");
-
-    const spi_bus_config_t bus_config = {
-        .mosi_io_num = MAX30003_MOSI_GPIO,
-        .miso_io_num = MAX30003_MISO_GPIO,
-        .sclk_io_num = MAX30003_SCK_GPIO,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .data4_io_num = -1,
-        .data5_io_num = -1,
-        .data6_io_num = -1,
-        .data7_io_num = -1,
+    static ecg_io_t io;
+    io = (ecg_io_t){
+        .samples = xQueueCreate(ECG_QUEUE_CAPACITY, sizeof(ecg_input_t)),
+        .commands = xQueueCreate(4, sizeof(ecg_command_t)),
+        .frames = xQueueCreate(ECG_OUTPUT_CAPACITY, sizeof(ecg_frame_t)),
+        .results = xQueueCreate(1, sizeof(ecg_result_t)),
+        .diagnostics = xQueueCreate(1, sizeof(ecg_diagnostics_t)),
+        .source = source,
+        .source_mode = ECG_SOURCE_MODE,
+        .queue_capacity = ECG_QUEUE_CAPACITY,
     };
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus_config, SPI_DMA_DISABLED));
-
-    const spi_device_interface_config_t sensor_config = {
-        .command_bits = 8,
-        .mode = 0,
-        .clock_speed_hz = 1000000,
-        .spics_io_num = MAX30003_CS_GPIO,
-        .cs_ena_pretrans = 1,
-        .cs_ena_posttrans = 1,
-        .queue_size = 1,
-        .flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY,
-    };
-    spi_device_handle_t sensor;
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &sensor_config, &sensor));
-
-    vTaskDelay(pdMS_TO_TICKS(100));
-    max30003_write_register(sensor, MAX30003_REG_SW_RST, 0);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    // Datasheet p. 32: premetti un NO-OP alla lettura di INFO dopo il reset.
-    (void)max30003_read_register(sensor, MAX30003_REG_NOOP);
-
-    uint32_t info = max30003_read_register(sensor, MAX30003_REG_INFO);
-    if ((info & MAX30003_INFO_MASK) != MAX30003_INFO_MATCH) {
-        printf("# INFO = 0x%06" PRIX32 " | firma inattesa\n", info);
-        return;
-    }
-    printf("# INFO = 0x%06" PRIX32 " | MAX30003 riconosciuto\n", info);
-
-    if (!max30003_start_calibration(sensor)) {
-        return;
-    }
-
-    printf("# Calibrazione interna attiva | 1 Hz | 256 campioni/s nominali\n");
-    printf("indice,counts\n");
-    uint32_t next_sample = 0;
-    while (1) {
-        max30003_read_fifo(sensor, &next_sample);
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
+    ESP_ERROR_CHECK(io.samples && io.commands && io.frames && io.results && io.diagnostics
+                    ? ESP_OK : ESP_ERR_NO_MEM);
+    printf("# ECG ESP32-S3 | %s | %u campioni/s nominali\n", source, ECG_SAMPLE_RATE);
+    ESP_ERROR_CHECK(xTaskCreate(ecg_serial_task, "ecg_serial", 4096, &io,
+                               tskIDLE_PRIORITY + 1, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(ecg_analysis_task, "ecg_analysis", 4096, &io,
+                               tskIDLE_PRIORITY + 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(acquisition_task, "ecg_acquisition", 4096, &io,
+                               tskIDLE_PRIORITY + 3, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
