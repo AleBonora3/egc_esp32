@@ -1,5 +1,7 @@
 #include "ecg_pipeline.h"
 
+#include <string.h>
+
 #include "esp_timer.h"
 
 #include "ecg_clock.h"
@@ -40,12 +42,18 @@ static void report_beat(ecg_session_t *session, const ecg_beat_t *beat)
     send_frame(session, &frame);
 }
 
-static void end_session(ecg_session_t *session, ecg_end_status_t status, int64_t now)
+static void finish_segment(ecg_session_t *session)
 {
     ecg_beat_t beat;
-    if ((status == ECG_COMPLETE || status == ECG_STOPPED) &&
-        ecg_detector_finish(&session->detector, &beat)) {
+    while (ecg_detector_finish(&session->detector, &beat)) {
         report_beat(session, &beat);
+    }
+}
+
+static void end_session(ecg_session_t *session, ecg_end_status_t status, int64_t now)
+{
+    if (status == ECG_COMPLETE || status == ECG_STOPPED) {
+        finish_segment(session);
     }
     ecg_result_t *result = &session->result;
     result->status = status;
@@ -64,13 +72,13 @@ static void handle_control(ecg_session_t *session, ecg_clock_t *clock, const ecg
 {
     int64_t now = esp_timer_get_time();
     if (command->kind == ECG_START) {
-        *session = (ecg_session_t){
-            .io = session->io,
-            .result.id = command->id,
-            .slots = (uint64_t)command->seconds * ECG_SAMPLE_RATE,
-            .requested_us = now,
-            .last_us = now,
-        };
+        const ecg_io_t *io = session->io;
+        memset(session, 0, sizeof(*session));
+        session->io = io;
+        session->result.id = command->id;
+        session->slots = (uint64_t)command->seconds * ECG_SAMPLE_RATE;
+        session->requested_us = now;
+        session->last_us = now;
         if (command->utc_ms != 0 && !ecg_clock_sync(clock, command->utc_ms)) {
             end_session(session, ECG_CLOCK_ERROR, now);
         }
@@ -99,7 +107,8 @@ static void process_sample(ecg_session_t *session, const ecg_clock_t *clock, con
     } else if (sample->index != session->previous_index + 1 || sample->epoch != session->epoch) {
         ++session->result.gaps;
         session->result.unknown_gaps += (uint32_t)(sample->epoch - session->epoch);
-        session->detector = (ecg_detector_t){0};
+        finish_segment(session);
+        memset(&session->detector, 0, sizeof(session->detector));
     }
 
     uint64_t index = sample->index - session->first_index;
@@ -118,7 +127,8 @@ static void process_sample(ecg_session_t *session, const ecg_clock_t *clock, con
 
     if (sample->counts <= -131072 || sample->counts >= 131071) {
         ++session->result.invalid;
-        session->detector = (ecg_detector_t){0};
+        finish_segment(session);
+        memset(&session->detector, 0, sizeof(session->detector));
     } else if (session->io->source_mode != ECG_CALIBRATION) {
         ecg_beat_t beat;
         if (ecg_detector_feed(&session->detector, index, sample->counts, &beat)) {
@@ -133,7 +143,9 @@ static void process_sample(ecg_session_t *session, const ecg_clock_t *clock, con
 void ecg_analysis_task(void *arg)
 {
     const ecg_io_t *io = arg;
-    ecg_session_t session = {.io = io};
+    // Un solo task di analisi. I buffer del detector risiedono in RAM statica.
+    static ecg_session_t session;
+    session.io = io;
     ecg_clock_t clock = {0};
     for (;;) {
         ecg_command_t command;

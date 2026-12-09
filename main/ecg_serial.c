@@ -1,4 +1,5 @@
 #include "ecg_pipeline.h"
+#include "ecg_ble.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -34,6 +35,18 @@ static void handle_command(const ecg_io_t *io, char *line, uint32_t *active_id)
     uint64_t id = 0, seconds = 0, utc_ms = 0;
     char *args;
 
+    if (line[1] == '\0' && strchr("yYnN", line[0])) {
+        ecg_ble_confirm(line[0] == 'y' || line[0] == 'Y');
+        return;
+    }
+    if (strcmp(line, "BLE FORGET") == 0) {
+        ecg_ble_forget_bonds();
+        return;
+    }
+    if (strcmp(line, "ECG STATUS") == 0) {
+        printf("# ECG READY 1 %s\n", io->source);
+        return;
+    }
     if (strncmp(line, "ECG START ", 10) == 0) {
         args = line + 10;
         if (!read_number(&args, UINT32_MAX, &id) || id == 0 ||
@@ -143,6 +156,15 @@ void ecg_serial_task(void *arg)
         }
 
         int64_t now = esp_timer_get_time();
+        // A riposo lasciamo leggibili il confronto numerico e l'esito BLE.
+        // Una registrazione USB resta indipendente dal collegamento radio.
+        if (active_id == 0 && !ecg_ble_connected_securely()) {
+            next_status_us = now + 5000000;
+            continue;
+        }
+        if (active_id != 0 && next_status_us > now + 1000000) {
+            next_status_us = now;
+        }
         if (now >= next_status_us) {
             printf("# ECG READY 1 %s\n", io->source);
             ecg_diagnostics_t diag;

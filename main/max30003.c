@@ -5,6 +5,7 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_log.h"
 
 #define MAX30003_INT_GPIO   GPIO_NUM_4
 #define MAX30003_CS_GPIO   10
@@ -99,7 +100,7 @@ static bool max30003_configure(spi_device_handle_t sensor, bool internal_calibra
                    settings[i].name, settings[i].value, readback);
             return false;
         }
-        printf("# %s = 0x%06" PRIX32 " | OK\n", settings[i].name, readback);
+        ESP_LOGD("MAX30003", "%s = 0x%06" PRIX32 " | OK", settings[i].name, readback);
     }
 
     // PLLINT resta latched fino alla lettura di STATUS anche dopo il lock.

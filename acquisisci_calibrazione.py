@@ -79,7 +79,13 @@ def expected_marker(source):
 def identify_firmware(reader, source):
     expected = expected_marker(source)
     deadline = monotonic() + 5.0
+    next_query = 0.0
     while monotonic() < deadline:
+        # La scheda resta silenziosa durante il pairing. Riprova se si sta avviando.
+        now = monotonic()
+        if now >= next_query:
+            reader.port.write(b"ECG STATUS\n")
+            next_query = now + 1.0
         lines = reader.read()
         for position, line in enumerate(lines):
             if line.startswith(READY_PREFIX):
@@ -118,7 +124,7 @@ def show_elapsed(started_at, duration, last_elapsed):
     return last_elapsed
 
 
-def acquire_legacy(reader, duration, source, first_lines):
+def acquire_legacy(reader, duration, source, first_lines, live=None):
     print("Firmware precedente: cattura CSV con la durata controllata dal PC.")
     capture = Capture()
     started_at = None
@@ -139,11 +145,15 @@ def acquire_legacy(reader, duration, source, first_lines):
                     started_at = monotonic()
                     deadline = started_at + duration
                 capture.samples.append(sample)
+                if live is not None:
+                    live.sample(sample[0] - capture.samples[0][0], sample[1])
         last_elapsed = show_elapsed(started_at, duration, last_elapsed)
+        if live is not None and live.stop_requested.is_set():
+            return capture
     return capture
 
 
-def acquire_session(reader, duration, source):
+def acquire_session(reader, duration, source, live=None):
     port = reader.port
     capture = Capture()
     session_id = str(randbits(32) or 1).encode("ascii")
@@ -154,6 +164,7 @@ def acquire_session(reader, duration, source):
     begun = False
     deadline = monotonic() + duration + 10.0
     stop = b"ECG STOP " + session_id + b"\n"
+    stop_sent = False
     try:
         port.write(command + b"\n")
         while monotonic() < deadline:
@@ -186,15 +197,23 @@ def acquire_session(reader, duration, source):
                         if started_at is None:
                             started_at = monotonic()
                         capture.samples.append(sample)
+                        if live is not None:
+                            live.sample(*sample)
                 elif begun and (beat := BEAT_LINE.fullmatch(line)):
                     index, rr_us = map(int, beat.groups())
                     if index < duration * SAMPLE_RATE:
                         capture.peaks[index] = rr_us
+                        if live is not None:
+                            live.beat(index, rr_us)
                 elif line.startswith((b"# IRQ:", b"# CODA:")):
                     print(line.decode("ascii", errors="replace"))
                 elif begun and line.startswith(READY_PREFIX) and line != READY_PREFIX + expected_marker(source):
                     raise ValueError("La sorgente è cambiata durante l’acquisizione.")
             last_elapsed = show_elapsed(started_at, duration, last_elapsed)
+            if begun and not stop_sent and live is not None and live.stop_requested.is_set():
+                port.write(stop)
+                stop_sent = True
+                deadline = monotonic() + 10.0
     except KeyboardInterrupt:
         port.write(stop)
         raise
@@ -203,13 +222,13 @@ def acquire_session(reader, duration, source):
     raise ValueError("La scheda non ha inviato il riepilogo della sessione. Controlla la porta e il firmware.")
 
 
-def acquire_samples(port, duration, source="calibrazione"):
+def acquire_samples(port, duration, source="calibrazione", live=None):
     reader = SerialLines(port)
     session_supported, first_lines = identify_firmware(reader, source)
     if session_supported:
-        capture = acquire_session(reader, duration, source)
+        capture = acquire_session(reader, duration, source, live)
     else:
-        capture = acquire_legacy(reader, duration, source, first_lines)
+        capture = acquire_legacy(reader, duration, source, first_lines, live)
     if not capture.samples:
         raise ValueError("Nessun campione ricevuto. Controlla sorgente, sensore e configurazione del firmware.")
     return capture
@@ -273,30 +292,45 @@ def save_capture(capture, csv_path):
     print(f"CSV: {csv_path}")
 
 
+def record(args, live=None):
+    port = serial.Serial(baudrate=BAUD_RATE, timeout=0.1)
+    port.dtr = False
+    port.rts = False
+    port.port = args.port
+    with port:
+        print(f"Acquisizione da {args.port} per {args.seconds} s. "
+              f"Sorgente richiesta: {SOURCE_LABELS[args.source]}.", flush=True)
+        capture = acquire_samples(port, args.seconds, args.source, live)
+
+    output_dir = PERSONAL_OUTPUT_DIR if args.source == "ecg" else OUTPUT_DIR
+    output_dir.mkdir(exist_ok=True)
+    stem = f"{args.source}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    path = output_dir / f"{stem}.csv"
+    save_capture(capture, path)
+    return path, capture.result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default="COM15", help="Porta seriale (predefinita COM15)")
     parser.add_argument("--seconds", type=int, default=10, help="Durata della cattura (predefinita 10 s)")
     parser.add_argument("--source", choices=SOURCE_LABELS, default="calibrazione",
                         help="Sorgente attesa dal firmware")
+    parser.add_argument("--live", action="store_true", help="Mostra il tracciato durante l'acquisizione")
     args = parser.parse_args()
     if not 1 <= args.seconds <= MAX_SECONDS:
         parser.error(f"--seconds deve essere compreso tra 1 e {MAX_SECONDS}")
 
     try:
-        port = serial.Serial(baudrate=BAUD_RATE, timeout=0.1)
-        port.dtr = False
-        port.rts = False
-        port.port = args.port
-        with port:
-            print(f"Acquisizione da {args.port} per {args.seconds} s. "
-                  f"Sorgente richiesta: {SOURCE_LABELS[args.source]}.", flush=True)
-            capture = acquire_samples(port, args.seconds, args.source)
-
-        output_dir = PERSONAL_OUTPUT_DIR if args.source == "ecg" else OUTPUT_DIR
-        output_dir.mkdir(exist_ok=True)
-        stem = f"{args.source}_{datetime.now():%Y%m%d_%H%M%S_%f}"
-        save_capture(capture, output_dir / f"{stem}.csv")
+        if args.live:
+            try:
+                from ecg_live import show_live
+            except ImportError as error:
+                raise ValueError("L'anteprima richiede Tkinter, incluso di norma in Python per Windows.") from error
+            show_live(args.seconds, SAMPLE_RATE, SOURCE_LABELS[args.source],
+                      lambda live: record(args, live))
+        else:
+            record(args)
     except serial.SerialException as error:
         parser.exit(1, f"Errore seriale su {args.port}: {error}\nSe il monitor ESP-IDF e aperto, chiudilo e riprova.\n")
     except (OSError, ValueError) as error:
