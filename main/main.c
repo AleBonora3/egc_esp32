@@ -11,6 +11,7 @@
 #include "ecg_ble.h"
 #include "ecg_detector.h"
 #include "ecg_pipeline.h"
+#include "ecg_sd.h"
 #include "max30003.h"
 
 #define ECG_QUEUE_CAPACITY 256u
@@ -124,6 +125,7 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(io.samples && io.commands && io.frames && io.results && io.diagnostics
                     ? ESP_OK : ESP_ERR_NO_MEM);
+    ecg_sd_init(io.source_mode);
     ecg_ble_init();
     printf("# ECG ESP32-S3 | %s | %u campioni/s nominali\n", source, ECG_SAMPLE_RATE);
     ESP_ERROR_CHECK(xTaskCreate(ecg_serial_task, "ecg_serial", 4096, &io,

@@ -1,8 +1,10 @@
 #include "ecg_ble.h"
+#include "ecg_sd.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
@@ -70,7 +72,7 @@ void ecg_ble_confirm(bool accept)
     }
 }
 
-// Unica lettura di prova. NimBLE verifica i permessi prima della callback.
+// NimBLE verifica i permessi prima della callback.
 static int read_status(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt,
                        void *arg)
 {
@@ -79,11 +81,107 @@ static int read_status(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
            ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+// Solo il task NimBLE invia indicazioni e gestisce la connessione.
+// Il task SD attende la conferma prima di riutilizzare il pacchetto.
+static uint16_t archive_handle;
+static bool subscribed, authorized, awaiting_ack;
+static struct ble_npl_event send_event;
+static struct {
+    TaskHandle_t task;
+    uint8_t packet[253];
+    uint16_t length, payload;
+} tx;
+
+static void complete_packet(bool ok)
+{
+    awaiting_ack = false;
+    if (!ok) {
+        authorized = false;
+    }
+    xTaskNotify(tx.task, ok ? 1 : 2, eSetValueWithOverwrite);
+}
+
+static void cancel_transfer(void)
+{
+    authorized = false;
+    subscribed = false;
+    if (awaiting_ack) {
+        complete_packet(false);
+    }
+}
+
+static void send_packet(struct ble_npl_event *event)
+{
+    if (authorized && secure_link && subscribed) {
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(tx.packet, tx.length);
+        if (om && ble_gatts_indicate_custom(connection, archive_handle, om) == 0) {
+            awaiting_ack = true;
+            return;
+        }
+    }
+    complete_packet(false);
+}
+
+bool ecg_ble_send(char kind, const void *data, size_t length)
+{
+    const uint8_t *bytes = data;
+    tx.task = xTaskGetCurrentTaskHandle();
+    do {
+        size_t n = length < tx.payload ? length : tx.payload;
+        tx.packet[0] = kind;
+        if (n) {
+            memcpy(tx.packet + 1, bytes, n);
+            bytes += n;
+        }
+        tx.length = n + 1;
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &send_event);
+        uint32_t result;
+        // Anche il timeout ATT e la disconnessione sbloccano il task SD.
+        if (!xTaskNotifyWait(0, UINT32_MAX, &result, portMAX_DELAY) || result != 1) {
+            return false;
+        }
+        length -= n;
+    } while (length);
+    return true;
+}
+
+static int archive_request(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt,
+                           void *arg)
+{
+    if (!secure_link || conn != connection || !subscribed) {
+        return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    }
+    uint8_t request[5];
+    uint16_t length;
+    if (ble_hs_mbuf_to_flat(ctxt->om, request, sizeof(request), &length) != 0 ||
+        !((length == 1 && request[0] == 'L') || (length == 5 && request[0] == 'G'))) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    uint32_t id = 0;
+    if (length == 5) {
+        memcpy(&id, request + 1, sizeof(id));
+    }
+    uint16_t mtu = ble_att_mtu(conn);
+    if (mtu < 23 || !ecg_sd_claim()) {
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    // Tre byte ATT e un byte per il tipo di messaggio.
+    tx.payload = mtu > sizeof(tx.packet) + 3 ? sizeof(tx.packet) - 1 : mtu - 4;
+    if (!ecg_sd_request(length == 1, id)) {
+        ecg_sd_release();
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    authorized = true;
+    return 0;
+}
+
 // UUID a 128 bit in ordine little-endian, come richiesto da NimBLE.
 static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(
     0xa2,0xf5,0x71,0x13,0x0b,0x88,0x01,0x95,0x41,0x49,0x54,0x79,0x01,0x00,0x64,0xec);
 static const ble_uuid128_t status_uuid = BLE_UUID128_INIT(
     0xa2,0xf5,0x71,0x13,0x0b,0x88,0x01,0x95,0x41,0x49,0x54,0x79,0x02,0x00,0x64,0xec);
+static const ble_uuid128_t archive_uuid = BLE_UUID128_INIT(
+    0xa2,0xf5,0x71,0x13,0x0b,0x88,0x01,0x95,0x41,0x49,0x54,0x79,0x03,0x00,0x64,0xec);
 
 static const struct ble_gatt_svc_def services[] = {
     {
@@ -94,6 +192,14 @@ static const struct ble_gatt_svc_def services[] = {
                 .uuid = &status_uuid.u,
                 .access_cb = read_status,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN,
+                .min_key_size = 16,
+            },
+            {
+                .uuid = &archive_uuid.u,
+                .access_cb = archive_request,
+                .val_handle = &archive_handle,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                         BLE_GATT_CHR_F_WRITE_AUTHEN | BLE_GATT_CHR_F_INDICATE,
                 .min_key_size = 16,
             },
             {0}
@@ -229,7 +335,22 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         puts("# BLE Bond gia' presente. Se rimosso da Windows, usa BLE FORGET dopo la disconnessione.");
         ble_gap_terminate(event->repeat_pairing.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if (event->subscribe.attr_handle == archive_handle) {
+            subscribed = event->subscribe.cur_indicate;
+            if (!subscribed) {
+                authorized = false;
+            }
+        }
+        break;
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        if (event->notify_tx.attr_handle == archive_handle && awaiting_ack &&
+            event->notify_tx.status != 0) {
+            complete_packet(event->notify_tx.status == BLE_HS_EDONE);
+        }
+        break;
     case BLE_GAP_EVENT_DISCONNECT:
+        cancel_transfer();
         connection = BLE_HS_CONN_HANDLE_NONE;
         printf("# BLE Disconnesso %s L4 | %s (0x%03X)\n",
                secure_link ? "dopo" : "prima di",
@@ -247,6 +368,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
 static void on_sync(void)
 {
+    cancel_transfer();
     connection = BLE_HS_CONN_HANDLE_NONE;
     secure_link = false;
     pending = BLE_HS_CONN_HANDLE_NONE;
@@ -273,6 +395,7 @@ void ecg_ble_init(void)
     ESP_ERROR_CHECK(nimble_port_init());
     ble_npl_event_init(&forget_event, forget_bonds, NULL);
     ble_npl_event_init(&advertise_event, advertise_after_forget, NULL);
+    ble_npl_event_init(&send_event, send_packet, NULL);
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_YESNO;
     ble_hs_cfg.sm_mitm = 1;

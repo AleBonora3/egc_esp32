@@ -1,5 +1,7 @@
 #include "ecg_pipeline.h"
 #include "ecg_ble.h"
+#include "ecg_sd.h"
+#include "esp_random.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -78,7 +80,14 @@ static void handle_command(const ecg_io_t *io, char *line, uint32_t *active_id)
         return;
     }
 
+    if (command.kind == ECG_START && !ecg_sd_claim()) {
+        puts("# ECG ERROR sd_transfer_busy");
+        return;
+    }
     if (xQueueSend(io->commands, &command, 0) != pdTRUE) {
+        if (command.kind == ECG_START) {
+            ecg_sd_release();
+        }
         puts("# ECG ERROR command_queue_full");
     } else if (command.kind == ECG_START) {
         *active_id = command.id;
@@ -119,6 +128,12 @@ void ecg_serial_task(void *arg)
     uint32_t active_id = 0;
     int64_t next_status_us = 0;
     ecg_result_t result = {0};
+    bool local = CONFIG_ECG_SD_AUTOSTART_SECONDS > 0;
+    if (local) {
+        snprintf(command_line, sizeof(command_line), "ECG START %" PRIu32 " %u 0",
+                 esp_random() | 1u, (unsigned)CONFIG_ECG_SD_AUTOSTART_SECONDS);
+        handle_command(io, command_line, &active_id);
+    }
 
     for (;;) {
         // La console ESP-IDF usa letture non bloccanti nella configurazione standard.
@@ -142,7 +157,9 @@ void ecg_serial_task(void *arg)
 
         ecg_frame_t frame;
         if (xQueueReceive(io->frames, &frame, pdMS_TO_TICKS(20)) == pdTRUE) {
-            print_frame(&frame);
+            if (!local || frame.kind == ECG_FRAME_CLOCK) {
+                print_frame(&frame);
+            }
         }
 
         if (result.id == 0) {
@@ -150,7 +167,10 @@ void ecg_serial_task(void *arg)
         }
         // L'elaborazione pubblica il risultato solo dopo aver accodato tutti i frame.
         if (result.id != 0 && uxQueueMessagesWaiting(io->frames) == 0) {
+            ecg_sd_finish(&result);
+            ecg_sd_release();
             print_result(&result);
+            local = false;
             result.id = 0;
             active_id = 0;
         }

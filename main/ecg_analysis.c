@@ -6,6 +6,7 @@
 
 #include "ecg_clock.h"
 #include "ecg_detector.h"
+#include "ecg_sd.h"
 
 #define NO_SAMPLES_US 2000000
 
@@ -26,6 +27,7 @@ typedef struct {
 
 static void send_frame(ecg_session_t *session, const ecg_frame_t *frame)
 {
+    ecg_sd_frame(frame);
     if (xQueueSend(session->io->frames, frame, 0) != pdTRUE) {
         ++session->result.export_drops;
     }
@@ -104,10 +106,12 @@ static void process_sample(ecg_session_t *session, const ecg_clock_t *clock, con
         session->first_us = sample->observed_us;
         // Un nuovo settimeofday cambia l'ora di sistema, non l'inizio già registrato.
         session->result.utc_ms = ecg_clock_at(clock, sample->observed_us);
+        ecg_sd_start(session->result.id, session->result.utc_ms);
     } else if (sample->index != session->previous_index + 1 || sample->epoch != session->epoch) {
         ++session->result.gaps;
         session->result.unknown_gaps += (uint32_t)(sample->epoch - session->epoch);
         finish_segment(session);
+        ecg_sd_gap(sample->index - session->first_index, sample->epoch - session->epoch);
         memset(&session->detector, 0, sizeof(session->detector));
     }
 

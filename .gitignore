@@ -18,6 +18,7 @@
 
 # Acquisizioni ECG personali
 /acquisizioni_ecg_locali/
+*.BIN
 
 # Build artifacts and directories
 **/build/

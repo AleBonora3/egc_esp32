@@ -50,6 +50,7 @@ class Capture:
     samples: list[tuple[int, int]] = field(default_factory=list)
     peaks: dict[int, int] = field(default_factory=dict)
     result: Result | None = None
+    sd_messages: list[bytes] = field(default_factory=list)
 
 
 class SerialLines:
@@ -205,7 +206,9 @@ def acquire_session(reader, duration, source, live=None):
                         capture.peaks[index] = rr_us
                         if live is not None:
                             live.beat(index, rr_us)
-                elif line.startswith((b"# IRQ:", b"# CODA:")):
+                elif line.startswith((b"# IRQ:", b"# CODA:", b"# SD ")):
+                    if begun and line.startswith(b"# SD "):
+                        capture.sd_messages.append(line)
                     print(line.decode("ascii", errors="replace"))
                 elif begun and line.startswith(READY_PREFIX) and line != READY_PREFIX + expected_marker(source):
                     raise ValueError("La sorgente è cambiata durante l’acquisizione.")
@@ -242,12 +245,15 @@ def format_utc(utc_ms):
 
 
 def save_capture(capture, csv_path):
+    write_csv(csv_path, capture.samples, len(capture.samples), capture.peaks, capture.result)
+
+
+def write_csv(csv_path, samples, sample_count, peaks, result):
     missing_indices = 0
     restarts = 0
     previous_index = None
-    result = capture.result
-    export_incomplete = bool(result and (result.export_drops or result.samples != len(capture.samples) or
-                                         result.beats != len(capture.peaks)))
+    export_incomplete = bool(result and (result.export_drops or result.samples != sample_count or
+                                         result.beats != len(peaks)))
     metadata = ()
     if result:
         outcome = result.status
@@ -266,10 +272,10 @@ def save_capture(capture, csv_path):
                             "battiti_esp32", "bpm_esp32", "interruzioni_esp32", "perdite_ignote_esp32",
                             "campioni_saturi_esp32", "frame_scartati_esp32", "esito_esp32"))
         writer.writerow(columns)
-        for index, counts in capture.samples:
+        for index, counts in samples:
             row = [index, f"{index / SAMPLE_RATE:.9f}", counts]
             if result:
-                rr_us = capture.peaks.get(index)
+                rr_us = peaks.get(index)
                 row.extend((int(rr_us is not None), f"{rr_us / 1000:.3f}" if rr_us else ""))
                 row.extend(metadata if previous_index is None else [""] * len(metadata))
             writer.writerow(row)
@@ -279,7 +285,7 @@ def save_capture(capture, csv_path):
                 restarts += int(change <= 0)
             previous_index = index
 
-    print(f"Campioni salvati: {len(capture.samples)}")
+    print(f"Campioni salvati: {sample_count}")
     print(f"Indici mancanti: {missing_indices} | Ripartenze o indici duplicati: {restarts}")
     if result:
         print(f"ESP32: {result.beats} battiti rilevati | BPM medio: {bpm or 'non disponibile'}")
@@ -287,9 +293,23 @@ def save_capture(capture, csv_path):
         print(f"Interruzioni: {result.gaps} ({result.unknown_gaps} perdite di durata ignota) | "
               f"Campioni saturi: {result.invalid} | Frame scartati in uscita: {result.export_drops}")
         if export_incomplete:
-            print(f"Trasferimento incompleto: ricevuti {len(capture.samples)}/{result.samples} campioni "
-                  f"e {len(capture.peaks)}/{result.beats} picchi.")
+            print(f"Trasferimento incompleto: ricevuti {sample_count}/{result.samples} campioni "
+                  f"e {len(peaks)}/{result.beats} picchi.")
     print(f"CSV: {csv_path}")
+
+
+def verify_sd(capture):
+    """Controllo della sessione sintetica da 10 s sul firmware già installato."""
+    messages = capture.sd_messages
+    if (any(m.startswith(b"# SD ERROR") for m in messages)
+            or b"# SD READBACK CRC OK" not in messages or b"# SD OK blocchi=11" not in messages):
+        raise ValueError("Verifica microSD fallita o rilettura CRC non confermata. CSV USB salvato.")
+    result = capture.result
+    if (not result or result.status != "complete" or result.samples != 2560 or result.beats != 10
+            or result.gaps or result.invalid or result.export_drops or len(capture.samples) != 2560
+            or len(capture.peaks) != 10):
+        raise ValueError("Rilettura microSD riuscita, ma acquisizione sintetica o trasferimento USB incompleto.")
+    print("TEST SD OK - 2560 campioni, 10 picchi, 11 blocchi riletti e CRC corretti.")
 
 
 def record(args, live=None):
@@ -307,6 +327,8 @@ def record(args, live=None):
     stem = f"{args.source}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     path = output_dir / f"{stem}.csv"
     save_capture(capture, path)
+    if args.verifica_sd:
+        verify_sd(capture)
     return path, capture.result
 
 
@@ -317,7 +339,11 @@ def main():
     parser.add_argument("--source", choices=SOURCE_LABELS, default="calibrazione",
                         help="Sorgente attesa dal firmware")
     parser.add_argument("--live", action="store_true", help="Mostra il tracciato durante l'acquisizione")
+    parser.add_argument("--verifica-sd", action="store_true",
+                        help="Controlla scrittura e rilettura SD per 10 s con --source sintetica, senza flash")
     args = parser.parse_args()
+    if args.verifica_sd and (args.source != "sintetica" or args.seconds != 10):
+        parser.error("--verifica-sd richiede --source sintetica e durata 10 s")
     if not 1 <= args.seconds <= MAX_SECONDS:
         parser.error(f"--seconds deve essere compreso tra 1 e {MAX_SECONDS}")
 

@@ -1,7 +1,35 @@
-# Prima prova BLE su ESP32-S3
+# BLE su ESP32-S3
 
-Il firmware espone una caratteristica di sola lettura con la stringa di prova `ECG-S3 L4`.
-L'acquisizione, i CSV e il grafico live continuano a usare USB. Nessun campione ECG viene pubblicato via radio.
+Il firmware espone lo stato `ECG-S3 L4` e permette di scaricare le registrazioni chiuse sulla microSD. L'avvio manuale e il grafico live continuano a usare USB.
+
+## Scaricare una registrazione da Windows
+
+1. Con gli elettrodi scollegati, esegui **Build** e **Flash** del progetto aggiornato. Lascia inserita la microSD. Se Windows è già associato a ECG-S3, prova direttamente il comando seguente. Per la prima associazione segui la sezione dedicata più avanti.
+2. A registrazione terminata, esegui da PowerShell nella cartella del progetto
+
+```powershell
+& 'C:\Program Files\Python313\python.exe' .\scarica_sd.py
+```
+
+3. Identifica la sessione per sorgente, dimensione e inizio UTC. Sostituisci il nome di esempio con quello elencato
+
+```powershell
+& 'C:\Program Files\Python313\python.exe' .\scarica_sd.py 1234ABCD.BIN --csv
+```
+
+Il client usa Bleak e il convertitore del progetto (richiede anche pyserial). Il trasferimento avviene via BLE senza occupare COM15. Il BIN originale rimane sulla scheda. Sul PC trovi la copia in `acquisizioni_ecg_locali`. Con `--csv` ottieni anche un CSV per il visualizzatore. Per un BIN già scaricato usa `python .\converti_sd.py .\acquisizioni_ecg_locali\1234ABCD.BIN`. I file esistenti vengono preservati.
+
+Durante l'elenco o il download attendi la fine del comando prima di avviare un'acquisizione. Se la connessione cade, rilancia il download dall'inizio. Il client verifica dimensione, sequenza, sessione, CRC32 e record finale prima di pubblicare il BIN. Una sessione fermata con STOP può essere integra anche se il suo esito è `stopped`. Un file troncato viene rifiutato.
+
+### Cache GATT dopo il flash
+
+Se `verifica_ble.py` riesce ma `scarica_sd.py` non trova la caratteristica microSD, Windows potrebbe avere ancora la tabella GATT del firmware precedente. Lo script prova a rileggere il solo servizio ECG-S3. Se anche questa operazione fallisce, verifica di aver caricato il firmware aggiornato. In Windows rimuovi ECG-S3 dai dispositivi associati. Con la connessione chiusa digita `BLE FORGET` nel monitor seriale, attendi la conferma e ripeti l'associazione confrontando le sei cifre. Rilancia quindi `scarica_sd.py`.
+
+### Protocollo dell'archivio
+
+La caratteristica `ec640003-7954-4941-9501-880b1371f5a2` accetta scritture con risposta sulla connessione protetta. Il client abilita le indicazioni GATT, poi scrive `L` per l'elenco oppure `G` seguito dai quattro byte del nome esadecimale in little endian. Il firmware costruisce il percorso nella radice della microSD.
+
+Ogni messaggio `F` contiene ID del file, dimensione in byte, inizio UTC in millisecondi e sorgente (formato Python `<IIqH`). I pacchetti `D` trasportano i byte originali del BIN. `Z` conclude la richiesta, `E` indica un errore. L'ESP32 aspetta la conferma di ciascuna indicazione e riutilizza il buffer da 4096 byte del task SD.
 
 ## Monitor seriale
 

@@ -20,4 +20,12 @@ config ECG_SYNTHETIC_GAPS
     depends on ECG_SYNTHETIC_SOURCE
     default n
 
+config ECG_SD_AUTOSTART_SECONDS
+    int "Record to microSD on boot (seconds, 0 = wait for USB)"
+    range 0 86400
+    default 0
+    help
+        Start one local recording at boot, without streaming samples over USB.
+        UTC stays unknown until the clock is synchronized.
+
 endmenu
